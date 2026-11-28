@@ -5,7 +5,7 @@
             "name": "Debug MonteCarloPricer",
             "type": "cppdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/build/MonteCarloPricer",
+            "program": "${command:cmake.launchTargetPath}",
             "args": [],
             "cwd": "${workspaceFolder}",
             "MIMode": "gdb",
