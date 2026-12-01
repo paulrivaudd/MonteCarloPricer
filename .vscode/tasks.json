@@ -5,7 +5,7 @@
             "label": "CMake: configure",
             "type": "shell",
             "command": "cmake",
-            "args": ["-S", "${workspaceFolder}", "-B", "${workspaceFolder}/build", "-DCMAKE_BUILD_TYPE=Debug"],
+            "args": ["-S", "${workspaceFolder}", "-B", "${workspaceFolder}/build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Debug"],
             "problemMatcher": []
         },
         {
