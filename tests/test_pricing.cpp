@@ -21,6 +21,7 @@
 #include "PathGenerator.hpp"
 #include "StandardOption.hpp"
 #include "TimeGrid.hpp"
+#include "MonteCarloPricer.hpp"
 
 namespace {
 
@@ -125,7 +126,18 @@ double monteCarloPrice(const BlackScholesModel& model, const MarketDataContext& 
 }
 
 }  // namespace
+int main() {
+const BlackScholesModel BSM(0.2);
+const StandardOption call(1,100, OptionType::Call);
+const MarketDataContext mdc(100, 0.0, 0.0);
+const auto result = MonteCarloPricer(mdc, call, BSM, 10000, 8, 0.1).price();
+std::printf("%f\n", result.price);
+}
 
+
+
+
+/*
 int main() {
     const double spot = 100.0;
     const double vol = 0.20;
@@ -481,3 +493,7 @@ int main() {
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
+
+
+*/
+

@@ -11,6 +11,7 @@ add_library(pricer_core
     src/StandardOption.cpp
     src/BlackScholesModel.cpp
     src/PathGenerator.cpp
+    src/MonteCarloPricer.cpp
 )
 target_include_directories(pricer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(pricer_core PRIVATE -Wall -Wextra -Wpedantic)
