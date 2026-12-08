@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "AsianOption.hpp"
 #include "BlackScholesAnalytics.hpp"
 #include "BlackScholesModel.hpp"
 #include "MarketDataContext.hpp"
@@ -647,6 +648,127 @@ int main() {
         checkThrows([&] { blackScholesPrice(bench, 100.0, 1.0, std::nan(""), OptionType::Call); },
                     "non-finite sigma throws");
         checkThrows([] { normalCdf(std::nan("")); }, "normalCdf(NaN) throws");
+    }
+
+    //Test for AsianOption : 
+    std::printf("\n15. AsianOption\n");
+    {
+        //le sous-jacent vautt 110 en t=0.5 et 130 en t=1, la moyenne est de 
+        //120, donc le payoff du call asiatique est (strike 100), 20 paye en t=1.
+        const Path path{{0.0,0.5,1.0}, {{100.0},{110.0},{130.0}}};
+
+        const AsianOption call(100.0, {0.5, 1.0});
+        const std::vector<Cashflow> flows = call.cashflows(path);
+
+        check(flows.size()==1, "one cashflow");
+        checkClose(flows[0].amount, 20.0, 1e-12, "arithmetic average payoff");
+        checkClose(flows[0].paymentTime, 1.0, 1e-12, "paid at the last observation date");
+
+
+        //pareil pour le put on teste 
+        const AsianOption put(130.0, {0.5,1.0}, OptionType::Put);
+        const std::vector<Cashflow> putFlows = put.cashflows(path);
+        checkClose(putFlows[0].amount, 10.0, 1e-12, "put pays K - avg");
+
+        const AsianOption put100(100.0, {0.5,1.0}, OptionType::Put);
+        checkClose(put100.cashflows(path)[0].amount, 0.0, 1e-12, "OTM put pays 0");
+
+        //équivalence entre StandardOption et AsianOption en 1 date seulement 
+        const AsianOption singleDate(100.0, {1.0});
+        const StandardOption european(1.0, 100.0, OptionType::Call);
+        check(singleDate.cashflows(path)[0].amount
+                  == european.cashflows(path)[0].amount,
+              "one date: Asian call equals the European call");
+        check(singleDate.cashflows(path)[0].paymentTime
+                  == european.cashflows(path)[0].paymentTime,
+              "one date: same payment date");
+
+        const AsianOption singleDatePut(100.0, {1.0}, OptionType::Put);
+        const StandardOption europeanPut(1.0, 100.0, OptionType::Put);
+        check(singleDatePut.cashflows(path)[0].amount
+                  == europeanPut.cashflows(path)[0].amount,
+              "one date: Asian put equals the European put");
+
+        //polymorphisme illustré 
+        const Option& asAbstract = singleDate;
+        const Option& asEuropean = european;
+        check(asAbstract.cashflows(path)[0].amount
+                  == asEuropean.cashflows(path)[0].amount,
+              "one date: equal through the abstract Option interface");
+
+        //la parité par chemin 
+        // L'identite max(A-K,0) - max(K-A,0) = A - K ne depend d'aucune
+        // hypothese : elle vaut sur chaque chemin, pour tout strike. Les quatre
+        // strikes couvrent les trois regimes -- call actif, put actif, et le
+        // point mort ou les deux valent zero.
+        const double average = 120.0;  // (110 + 130) / 2, calcule a la main
+        for (double strike : {80.0, 100.0, 120.0, 130.0}) {
+            const AsianOption c(strike, {0.5, 1.0});
+            const AsianOption p(strike, {0.5, 1.0}, OptionType::Put);
+            checkClose(c.cashflows(path)[0].amount - p.cashflows(path)[0].amount,
+                       average - strike, 1e-12,
+                       "path parity at K = " + std::to_string(static_cast<int>(strike)));
+        }
+        // le meme MonteCarloPricer, sans modification, price un produit path-dependent.
+        // Avec sigma = 0 le chemin est deterministe, donc la moyenne et le prix s'ecrivent.
+        {
+            const MarketDataContext flat(100.0, 0.03, 0.0);
+            const BlackScholesModel deterministic(0.0);
+            const std::vector<double> dates{0.25, 0.5, 0.75, 1.0};
+            const AsianOption asian(100.0, dates);
+
+            // L'attendu est recalcule ici, independamment du produit.
+            double forwardSum = 0.0;
+            for (double t : dates) {
+                forwardSum += 100.0 * std::exp(0.03 * t);
+            }
+            const double expectedAverage =
+                forwardSum / static_cast<double>(dates.size());
+            const double expected =
+                flat.discount(1.0) * std::max(expectedAverage - 100.0, 0.0);
+
+            const PricingResult result =
+                MonteCarloPricer(flat, asian, deterministic, 1000, 7, 1.0 / 252).price();
+            checkClose(result.price, expected, 1e-10,
+                       "sigma = 0 Asian price is deterministic");
+            checkClose(result.standardError, 0.0, 1e-12,
+                       "identical paths have no standard error");
+
+            // Averaging reduces the variance of the effective underlying, so
+            // the Asian must be cheaper than the European of the same strike
+            // and maturity. This is the only check that prices the Asian under
+            // genuine diffusion: with vol = 0 every path is identical.
+            const BlackScholesModel diffusive(0.20);
+            const PricingResult mc =
+                MonteCarloPricer(flat, asian, diffusive, 20000, 20251208, 1.0 / 252).price();
+            check(std::isfinite(mc.price) && mc.price > 0.0,
+                  "the engine prices the Asian: finite and positive");
+            check(mc.nPaths == 20000u, "nPaths is reported back");
+
+            const double euro =
+                blackScholesPrice(flat, 100.0, 1.0, 0.20, OptionType::Call);
+            check(mc.price < euro,
+                  "averaging makes the Asian cheaper than the European");
+        }
+
+        // Rejected inputs. The t = 0 case is the load-bearing one: the pricing
+        // rule says the average must not include S0, and refusing t = 0 in the
+        // constructor is what makes that true by construction rather than by
+        // convention.
+        checkThrows([] { AsianOption(0.0, {1.0}); }, "strike <= 0 throws");
+        checkThrows([] { AsianOption(std::nan(""), {1.0}); }, "non-finite strike throws");
+        checkThrows([] { AsianOption(100.0, std::vector<double>{}); },
+                    "empty observation times throws");
+        checkThrows([] { AsianOption(100.0, {0.0, 1.0}); },
+                    "an observation time at 0 throws");
+        checkThrows([] { AsianOption(100.0, {-0.5, 1.0}); },
+                    "a negative observation time throws");
+        checkThrows([] { AsianOption(100.0, {std::nan(""), 1.0}); },
+                    "a non-finite observation time throws");
+        checkThrows([] { AsianOption(100.0, {1.0, 0.5}); },
+                    "unsorted observation times throw");
+        checkThrows([] { AsianOption(100.0, {0.5, 0.5, 1.0}); },
+                    "duplicate observation times throw");
     }
 
     std::printf("\n%s  (%d checks, %d failed)\n",

@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_library(pricer_core
     src/MarketDataContext.cpp
     src/StandardOption.cpp
+    src/AsianOption.cpp
     src/BlackScholesModel.cpp
     src/PathGenerator.cpp
     src/MonteCarloPricer.cpp
