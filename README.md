@@ -2,10 +2,11 @@
 
 A Monte Carlo pricer for equity derivatives, written in C++17.
 
-> **Status: work in progress.** The pricer is assembled and validated against the closed form
-> (exercises 1–6): at a million paths a European call lands 0.008 from the Black–Scholes price, well
-> inside one standard error. What remains is the proof of genericity — a new payoff and a new
-> dynamics, each added without touching the engine (exercises 7–8) — and variance reduction
+> **Status: work in progress.** The pricer is assembled, validated against the closed form, and
+> extended once (exercises 1–7): at a million paths a European call lands 0.008 from the
+> Black–Scholes price, well inside one standard error, and an arithmetic-average Asian option was
+> added without a single line changing in the engine. What remains is the same proof on the model
+> side — a new dynamics without touching the products (exercise 8) — and variance reduction
 > (exercise 9). See the [roadmap](#roadmap).
 
 ## Design
@@ -166,6 +167,45 @@ the smaller ones; the four errors are not four independent draws, and `|error|` 
 monotonically — it happens to here, and often will not under another seed. And the standard error
 is itself estimated from the sample, so it carries its own uncertainty.
 
+### Adding a product
+
+Everything above claims the engine is payoff-agnostic. `AsianOption` is the claim being tested,
+and the measurement is the diff: adding it changed `AsianOption.hpp`, `AsianOption.cpp`,
+`CMakeLists.txt` and the test file, and **nothing** in `Model`, `PathGenerator`, `MCEngine`,
+`PathPricer` or `MonteCarloPricer`.
+
+An arithmetic-average Asian call pays `max(A − K, 0)` with `A = Σ S(tᵢ)/n`. What makes it the
+right product to test with is that it depends on the **whole trajectory**, not on one point. Had
+`Option` been designed the obvious way — `double payoff(double terminalSpot)` — it would have
+served exercises 1 to 6 perfectly and been unfixable here: no amount of subclassing recovers
+information the interface already discarded. That is why `cashflows` takes a `const Path&` and
+returns a *vector* of dated payments. The cost looked gratuitous while only European options
+existed; the Asian is the bill that never arrives.
+
+Two details carry the pricing rule. The average runs over the product's **own** observation dates,
+never over the simulated grid — the path always carries S₀ and 252 interior points, and including
+them would silently change the product. And `t = 0` is refused in the constructor, so excluding the
+initial spot is true by construction rather than by convention.
+
+The put is reached through a third constructor parameter defaulting to `OptionType::Call`, so every
+two-argument call keeps compiling and behaving identically. The one risk of a default argument is
+that forgetting it compiles silently; `OptionType` being an `enum class` removes the other half of
+the danger, since nothing numeric converts to it and a misordered argument is a compile error
+rather than a wrong price.
+
+**Validating a product with no closed form.** The arithmetic average of lognormals is not
+lognormal, so there is no 9.4134033839 to compare against. The validation is built from exact
+identities instead:
+
+| Property | Why it is exact |
+|---|---|
+| One observation date ⇒ the European payoff | Both products evaluate the same expression on the same `double`, so the test asserts `==`, not a tolerance |
+| `C − P = A − K` on every path | `max(A−K,0) − max(K−A,0) = A − K` holds for all `A` and `K`, with no distributional assumption |
+| σ = 0 ⇒ `e^{-rT}·max(Σ S₀e^{(r-q)tᵢ}/n − K, 0)` | The path is deterministic, so the average is known: 1.840227 through the full engine |
+| Asian < European, same strike and maturity | Averaging reduces the variance of the effective underlying (6.32 against 9.41) |
+
+Only the last is statistical, and it clears by 47 standard errors.
+
 ### Components
 
 | File | Role |
@@ -176,6 +216,7 @@ is itself estimated from the sample, so it carries its own uncertainty.
 | [`include/BlackScholesModel.hpp`](include/BlackScholesModel.hpp) | One-factor GBM, exact log-Euler step. |
 | [`include/Option.hpp`](include/Option.hpp) | Abstract `Option` interface and `OptionType`. |
 | [`include/StandardOption.hpp`](include/StandardOption.hpp) | European call / put. |
+| [`include/AsianOption.hpp`](include/AsianOption.hpp) | Arithmetic-average Asian call / put, paid at the last observation date. |
 | [`include/Path.hpp`](include/Path.hpp) | A simulated path: `times` and `spots[date][asset]`, with `spotAt`. |
 | [`include/Cashflow.hpp`](include/Cashflow.hpp) | A payment: payment time and undiscounted amount. |
 | [`include/TimeGrid.hpp`](include/TimeGrid.hpp) | `buildTimeGrid`: the simulation dates for a product and a step bound. |
@@ -207,9 +248,15 @@ const double reference = blackScholesPrice(market, 100.0, 1.0, 0.20, OptionType:
 ```
 
 The pricer builds the grid from `call.observationTimes()` itself, so the caller never names a
-simulation date. Nothing in that code mentions a put, geometric Brownian motion or a Gaussian draw:
-swap in an `AsianOption` or a `LocalVolModel` and it is unchanged — which is the property
-exercises 7 and 8 exist to demonstrate.
+simulation date. Nothing in that code mentions a put, geometric Brownian motion or a Gaussian draw,
+which is why pricing an Asian option is the same line with one word changed:
+
+```cpp
+const AsianOption asian(100.0, {0.25, 0.5, 0.75, 1.0});
+const PricingResult mc = MonteCarloPricer(market, asian, model, 200000, 42, 1.0 / 252).price();
+```
+
+Exercise 7 is that substitution, and exercise 8 is the same move on the model side.
 
 Reporting `mc.price` alone would be a mistake. 9.1997 against a true 9.2270 looks like a 0.027
 error, but the estimator's own noise at this path count is 0.0309, so the two numbers agree as
@@ -257,7 +304,7 @@ ctest --test-dir build --output-on-failure       # via CTest
 ```
 
 No test framework is required: the suite reports each check and returns a non-zero exit code on
-failure. 126 checks, covering ten kinds of property, in rough order of how useful they are when
+failure. 152 checks, covering eleven kinds of property, in rough order of how useful they are when
 something breaks:
 
 - **Contract and error handling.** Accessors round-trip, `discount(0) == 1`, negative rates are
@@ -298,6 +345,12 @@ something breaks:
   put–call parity to 1e−12 at three strikes on a dividend-paying market; `σ = 0` agreeing between
   formula and engine; `|C_MC − C_BS| ≤ 4·SE` at 100 000 paths; and the standard error halving when
   the path count quadruples.
+- **A path-dependent product on the same engine.** The brief's worked payoff; both branches of the
+  Asian payoff, one paying and one floored at zero; strict equality with `StandardOption` on a
+  single observation date, for the call and the put; the per-path parity identity at four strikes,
+  including the one where both payoffs vanish; the deterministic σ = 0 price through
+  `MonteCarloPricer`; the Asian priced under diffusion and cheaper than the European; and eight
+  rejected constructions, of which `t = 0` is the one the averaging rule depends on.
 
 Monte Carlo tolerances are set at roughly 3× the standard error for the given path count, and all
 seeds are fixed, so the suite is deterministic. If you reduce the path counts, widen the tolerances
@@ -313,7 +366,7 @@ Phase 1 — the pricing library:
 - [x] **Ex 4** `TimeGrid` and `PathGenerator`: build a grid, simulate a path
 - [x] **Ex 5** `PathPricer`, `Statistics`, `MCEngine`, `MonteCarloPricer`: discounting, averaging, standard error
 - [x] **Ex 6** `BlackScholesAnalytics` and statistical validation of the engine
-- [ ] **Ex 7** `AsianOption`: a new payoff without touching the engine
+- [x] **Ex 7** `AsianOption`: a new payoff without touching the engine
 - [ ] **Ex 8** `LocalVolModel`: a new dynamics without touching the products
 - [ ] **Ex 9** Variance reduction: antithetic variates
 
