@@ -15,13 +15,17 @@
 #include <string>
 #include <vector>
 
+#include "BlackScholesAnalytics.hpp"
 #include "BlackScholesModel.hpp"
 #include "MarketDataContext.hpp"
 #include "Path.hpp"
 #include "PathGenerator.hpp"
 #include "StandardOption.hpp"
 #include "TimeGrid.hpp"
+#include "MCEngine.hpp"
 #include "MonteCarloPricer.hpp"
+#include "PathPricer.hpp"
+#include "Statistics.hpp"
 
 namespace {
 
@@ -70,30 +74,6 @@ void checkThrows(Callable&& callable, const std::string& name) {
     }
 }
 
-// Standard normal CDF.
-double normalCdf(double x) {
-    return 0.5 * std::erfc(-x / std::sqrt(2.0));
-}
-
-// Closed-form Black-Scholes price, used as the reference for the Monte Carlo.
-// Implemented independently of the model, so that a mistake in the simulation
-// cannot cancel against an identical mistake in the reference.
-double blackScholesPrice(double spot, double strike, double rate, double dividend,
-                         double vol, double maturity, OptionType type) {
-    const double stdDev = vol * std::sqrt(maturity);
-    const double d1 = (std::log(spot / strike)
-                       + (rate - dividend + 0.5 * vol * vol) * maturity) / stdDev;
-    const double d2 = d1 - stdDev;
-
-    const double discountedSpot = spot * std::exp(-dividend * maturity);
-    const double discountedStrike = strike * std::exp(-rate * maturity);
-
-    if (type == OptionType::Call) {
-        return discountedSpot * normalCdf(d1) - discountedStrike * normalCdf(d2);
-    }
-    return discountedStrike * normalCdf(-d2) - discountedSpot * normalCdf(-d1);
-}
-
 // Simulate to maturity in nSteps steps and return the mean discounted payoff.
 // This is the loop MCEngine takes over in exercise 5.
 double monteCarloPrice(const BlackScholesModel& model, const MarketDataContext& market,
@@ -126,18 +106,7 @@ double monteCarloPrice(const BlackScholesModel& model, const MarketDataContext& 
 }
 
 }  // namespace
-int main() {
-const BlackScholesModel BSM(0.2);
-const StandardOption call(1,100, OptionType::Call);
-const MarketDataContext mdc(100, 0.0, 0.0);
-const auto result = MonteCarloPricer(mdc, call, BSM, 10000, 8, 0.1).price();
-std::printf("%f\n", result.price);
-}
 
-
-
-
-/*
 int main() {
     const double spot = 100.0;
     const double vol = 0.20;
@@ -246,8 +215,8 @@ int main() {
         for (const Case& testCase : cases) {
             const double mc = monteCarloPrice(model, market, testCase.strike, maturity,
                                               testCase.type, nPaths, 1, 42);
-            const double analytic = blackScholesPrice(spot, testCase.strike, rate, dividend,
-                                                      vol, maturity, testCase.type);
+            const double analytic = blackScholesPrice(market, testCase.strike, maturity,
+                                                      vol, testCase.type);
             checkClose(mc, analytic, 0.12, testCase.label);
         }
     }
@@ -255,8 +224,8 @@ int main() {
     std::printf("\n6. Step-size independence (exact scheme, no discretization bias)\n");
     {
         const int nPaths = 200000;
-        const double analytic = blackScholesPrice(spot, 100.0, rate, dividend, vol,
-                                                  maturity, OptionType::Call);
+        const double analytic =
+            blackScholesPrice(market, 100.0, maturity, vol, OptionType::Call);
         for (int nSteps : {1, 12, 252}) {
             const double mc = monteCarloPrice(model, market, 100.0, maturity,
                                               OptionType::Call, nPaths, nSteps, 7);
@@ -488,12 +457,201 @@ int main() {
                     "grid containing duplicates throws");
     }
 
+    std::printf("\n11. Statistics\n");
+    {
+        // The brief's worked example: 1, 2, 3.
+        Statistics stats;
+        stats.add(1.0);
+        stats.add(2.0);
+        stats.add(3.0);
+        check(stats.count() == 3u, "count() counts the observations");
+        checkClose(stats.mean(), 2.0, 1e-12, "mean of 1, 2, 3");
+        checkClose(stats.sampleVariance(), 1.0, 1e-12, "sampleVariance divides by N-1");
+        checkClose(stats.standardError(), std::sqrt(1.0 / 3.0), 1e-12,
+                   "standardError = sqrt(s2/N)");
+
+        // Welford must stay accurate when the mean dwarfs the spread -- the
+        // case that sinks the naive sum-of-squares formula.
+        {
+            Statistics shifted;
+            const double offset = 1e9;
+            for (double x : {1.0, 2.0, 3.0}) shifted.add(offset + x);
+            checkClose(shifted.sampleVariance(), 1.0, 1e-6,
+                       "variance survives a 1e9 offset");
+        }
+
+        // An empty or single-observation sample has no variance to report.
+        {
+            Statistics empty;
+            checkThrows([&] { empty.mean(); }, "mean() with no observation throws");
+            checkThrows([&] { empty.sampleVariance(); }, "sampleVariance() of 0 throws");
+            Statistics one;
+            one.add(1.0);
+            checkThrows([&] { one.sampleVariance(); }, "sampleVariance() of 1 throws");
+            checkThrows([&] { one.standardError(); }, "standardError() of 1 throws");
+        }
+        checkThrows([] { Statistics().add(std::nan("")); }, "add(NaN) throws");
+    }
+
+    std::printf("\n12. PathPricer discounting\n");
+    {
+        // One cashflow of 10 paid at t = 1 with r = 3%: PV = 10 exp(-0.03).
+        const MarketDataContext flat(100.0, 0.03, 0.0);
+        const StandardOption atTheMoney(1.0, 100.0, OptionType::Call);
+        const PathPricer pricer(atTheMoney, flat);
+
+        Path path;
+        path.times = {0.0, 1.0};
+        path.spots = {{100.0}, {110.0}};
+        checkClose(pricer.presentValue(path), 10.0 * std::exp(-0.03), 1e-12,
+                   "PV = amount x discount(paymentTime)");
+
+        // Out of the money: no cashflow value, no PV.
+        Path worthless;
+        worthless.times = {0.0, 1.0};
+        worthless.spots = {{100.0}, {90.0}};
+        checkClose(pricer.presentValue(worthless), 0.0, 1e-12,
+                   "a zero payoff discounts to zero");
+    }
+
+    std::printf("\n13. MCEngine and MonteCarloPricer\n");
+    {
+        // With vol = 0 the price is a number we can write down exactly:
+        // exp(-rT) max(S0 exp((r-q)T) - K, 0). Any bias in the grid, the
+        // discounting or the assembly shows up here with no MC noise.
+        const double flatRate = 0.03;
+        const MarketDataContext flat(100.0, flatRate, 0.0);
+        const BlackScholesModel deterministic(0.0);
+        const StandardOption atTheMoney(1.0, 100.0, OptionType::Call);
+
+        const std::size_t paths = 1000;
+        const PricingResult result =
+            MonteCarloPricer(flat, atTheMoney, deterministic, paths, 42, 1.0 / 12).price();
+
+        const double exact =
+            std::exp(-flatRate) * std::max(100.0 * std::exp(flatRate) - 100.0, 0.0);
+        checkClose(result.price, exact, 1e-10, "vol = 0 gives the discounted forward payoff");
+        checkClose(result.standardError, 0.0, 1e-12, "identical paths have no standard error");
+        check(result.nPaths == paths, "nPaths is reported back");
+
+        // The engine must consume one generator, not restart it: a restarted
+        // generator would report a zero standard error here too.
+        {
+            const BlackScholesModel diffusive(0.20);
+            const PricingResult noisy =
+                MonteCarloPricer(flat, atTheMoney, diffusive, paths, 42, 1.0 / 12).price();
+            check(noisy.standardError > 0.0, "a diffusive model has a positive SE");
+            const PricingResult repeat =
+                MonteCarloPricer(flat, atTheMoney, diffusive, paths, 42, 1.0 / 12).price();
+            check(repeat.price == noisy.price, "the same seed reproduces the price");
+        }
+
+        // A sample of fewer than two paths has no standard error to report.
+        checkThrows([] { MCEngine(1); }, "MCEngine(1) throws");
+        checkThrows([] { MCEngine(0); }, "MCEngine(0) throws");
+    }
+
+    std::printf("\n14. Analytic pricing and statistical validation\n");
+    {
+        // The brief's experiment: S0 = 100, K = 100, T = 1, r = 3%, q = 0,
+        // sigma = 20%.
+        const MarketDataContext bench(100.0, 0.03, 0.0);
+        const double benchVol = 0.20;
+        const double benchMaturity = 1.0;
+        const double reference = 9.4134033839;
+
+        const double analyticCall =
+            blackScholesPrice(bench, 100.0, benchMaturity, benchVol, OptionType::Call);
+        checkClose(analyticCall, reference, 1e-8, "ATM call matches the reference to 1e-8");
+
+        // normalCdf is a distribution function: bounded, centred, symmetric.
+        checkClose(normalCdf(0.0), 0.5, 1e-15, "normalCdf(0) = 1/2");
+        checkClose(normalCdf(-8.0) + normalCdf(8.0), 1.0, 1e-15, "normalCdf is symmetric");
+        check(normalCdf(-40.0) >= 0.0 && normalCdf(40.0) <= 1.0,
+              "normalCdf stays inside [0, 1] in the tails");
+        check(normalCdf(-8.0) > 0.0, "the far tail does not collapse to zero");
+
+        // Put-call parity: C - P = S0 exp(-qT) - K exp(-rT), exactly, because
+        // the put is built from the call. Checked on a dividend-paying market
+        // so that the exp(-qT) term is actually exercised.
+        {
+            const MarketDataContext dividendPaying(100.0, 0.05, 0.02);
+            for (double strike : {80.0, 100.0, 120.0}) {
+                const double c = blackScholesPrice(dividendPaying, strike, benchMaturity,
+                                                   benchVol, OptionType::Call);
+                const double p = blackScholesPrice(dividendPaying, strike, benchMaturity,
+                                                   benchVol, OptionType::Put);
+                const double parity = dividendPaying.spot() * std::exp(-0.02 * benchMaturity)
+                                      - strike * dividendPaying.discount(benchMaturity);
+                checkClose(c - p, parity, 1e-12,
+                           "parity at K = " + std::to_string(static_cast<int>(strike)));
+            }
+        }
+
+        // sigma = 0: deterministic, and it must agree with what the engine
+        // produces on the same inputs.
+        {
+            const double zeroVolAnalytic =
+                blackScholesPrice(bench, 100.0, benchMaturity, 0.0, OptionType::Call);
+            const double exact = bench.discount(benchMaturity)
+                * std::max(100.0 * std::exp(0.03 * benchMaturity) - 100.0, 0.0);
+            checkClose(zeroVolAnalytic, exact, 1e-12, "sigma = 0 discounts the forward payoff");
+
+            const BlackScholesModel deterministic(0.0);
+            const StandardOption call(benchMaturity, 100.0, OptionType::Call);
+            const PricingResult mc =
+                MonteCarloPricer(bench, call, deterministic, 1000, 1, 1.0 / 12).price();
+            checkClose(mc.price, zeroVolAnalytic, 1e-10, "sigma = 0 agrees with the engine");
+
+            // Deep out of the money with no diffusion: worth nothing.
+            checkClose(blackScholesPrice(bench, 1e6, benchMaturity, 0.0, OptionType::Call),
+                       0.0, 1e-12, "sigma = 0 far OTM call is worthless");
+        }
+
+        // The statistical test: |C_MC - C_BS| must sit inside 4 standard
+        // errors. Fixed seed and path count, so this cannot fail at random --
+        // it is a regression test on the engine, not a fresh experiment.
+        {
+            const BlackScholesModel diffusive(benchVol);
+            const StandardOption call(benchMaturity, 100.0, OptionType::Call);
+            const PricingResult mc =
+                MonteCarloPricer(bench, call, diffusive, 100000, 20251208, 1.0 / 12).price();
+
+            const double error = std::fabs(mc.price - analyticCall);
+            std::printf("         MC %.6f  BS %.6f  SE %.6f  |err| %.6f  4xSE %.6f\n",
+                        mc.price, analyticCall, mc.standardError, error,
+                        4.0 * mc.standardError);
+            check(error <= 4.0 * mc.standardError, "|C_MC - C_BS| <= 4 SE at N = 100k");
+        }
+
+        // SE must fall like 1/sqrt(N): quadrupling the paths halves it. Loose
+        // bounds, since the SE is itself an estimate.
+        {
+            const BlackScholesModel diffusive(benchVol);
+            const StandardOption call(benchMaturity, 100.0, OptionType::Call);
+            const PricingResult coarse =
+                MonteCarloPricer(bench, call, diffusive, 25000, 7, 1.0 / 12).price();
+            const PricingResult fine =
+                MonteCarloPricer(bench, call, diffusive, 100000, 7, 1.0 / 12).price();
+            const double ratio = coarse.standardError / fine.standardError;
+            checkClose(ratio, 2.0, 0.15, "4x the paths halves the standard error");
+        }
+
+        // Rejected inputs.
+        checkThrows([&] { blackScholesPrice(bench, 0.0, 1.0, 0.2, OptionType::Call); },
+                    "strike <= 0 throws");
+        checkThrows([&] { blackScholesPrice(bench, 100.0, 0.0, 0.2, OptionType::Call); },
+                    "maturity <= 0 throws");
+        checkThrows([&] { blackScholesPrice(bench, 100.0, 1.0, -0.2, OptionType::Call); },
+                    "negative sigma throws");
+        checkThrows([&] { blackScholesPrice(bench, 100.0, 1.0, std::nan(""), OptionType::Call); },
+                    "non-finite sigma throws");
+        checkThrows([] { normalCdf(std::nan("")); }, "normalCdf(NaN) throws");
+    }
+
     std::printf("\n%s  (%d checks, %d failed)\n",
                 g_failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED",
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
-
-
-*/
 
